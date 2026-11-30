@@ -1,0 +1,30 @@
+name: herolte-shim
+
+# Build the Galaxy S7 (herolte) S-Boot loader Images (xnu_boot.Image and probe.Image)
+# using Ubuntu's aarch64-linux-gnu-gcc so no local cross-compiler is needed on the host.
+on:
+  workflow_dispatch:
+  push:
+    branches: [herolte]
+    paths:
+      - "shim/herolte/**"
+      - ".github/workflows/herolte-shim.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install aarch64 cross-compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+      - name: Build herolte shim images
+        run: |
+          cd shim/herolte
+          CROSS=aarch64-linux-gnu- sh build.sh
+          shasum -a 256 out/*.Image | tee out/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herolte-shim
+          path: shim/herolte/out/

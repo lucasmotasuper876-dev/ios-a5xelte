@@ -1265,7 +1265,8 @@ herolte_best_spill_nodes(struct lcra_state *l, unsigned *out, unsigned k)
 ''')
 
 # 22. Where a Midgard compile's time goes, one line on stderr for any shader over half a second (HERO_MIDGARD_TIME=1:
-# every shader). On the phone stderr is the process's log (hero_log.c).
+# every shader), plus a portable Midgard shader cache (<sha1>.mid) keyed on post-optimise_nir NIR + scalar inputs so
+# compiled shaders survive libhakiosair rebuilds and can be pre-baked on a host Mac and delivered via the drop zone.
 change('Midgard timing: clock', '../../panfrost/midgard/midgard_compile.c',
        '''void
 midgard_compile_shader_nir(nir_shader *nir,
@@ -1275,8 +1276,124 @@ midgard_compile_shader_nir(nir_shader *nir,
 {
    midgard_debug = debug_get_option_midgard_debug();
 ''',
-       '''#include "util/os_time.h"
+       '''#include <unistd.h>
+#include <errno.h>
+#include "compiler/nir/nir_serialize.h"
+#include "util/blob.h"
+#include "util/mesa-sha1.h"
+#include "util/os_time.h"
 extern unsigned herolte_midgard_ra_rounds;
+
+/* HEROLTE: portable Midgard compiled-shader cache (<sha1>.mid), independent of LC_UUID and host/device arch */
+struct herolte_mid_hdr {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t info_size;
+   uint32_t bin_size;
+};
+
+static void
+herolte_mkdir_p(const char *dir)
+{
+   char buf[512];
+   size_t len = strlen(dir);
+   if (!len || len >= sizeof(buf))
+      return;
+   memcpy(buf, dir, len + 1);
+   for (char *p = buf + 1; *p; p++) {
+      if (*p == '/') {
+         *p = 0;
+         mkdir(buf, 0777);
+         *p = '/';
+      }
+   }
+   mkdir(buf, 0777);
+}
+
+static void
+herolte_mid_key(nir_shader *nir, const struct panfrost_compile_inputs *inputs, char hex[41])
+{
+   struct blob b;
+   blob_init(&b);
+   nir_serialize(&b, nir, true);
+   struct mesa_sha1 sha;
+   _mesa_sha1_init(&sha);
+   _mesa_sha1_update(&sha, "herolte-midgard-v1", 18);
+   _mesa_sha1_update(&sha, b.data, b.size);
+   uint32_t gpu_id = inputs->gpu_id;
+   uint8_t flags[3] = { inputs->is_blend ? 1 : 0, inputs->is_blit ? 1 : 0, inputs->no_idvs ? 1 : 0 };
+   uint32_t nr_samples = inputs->blend.nr_samples;
+   uint64_t blend_desc = inputs->blend.bifrost_blend_desc;
+   uint32_t view_mask = inputs->view_mask;
+   uint32_t pushable = inputs->pushable_ubos;
+   uint32_t fixed_var = inputs->fixed_varying_mask;
+   _mesa_sha1_update(&sha, &gpu_id, sizeof(gpu_id));
+   _mesa_sha1_update(&sha, flags, sizeof(flags));
+   _mesa_sha1_update(&sha, &nr_samples, sizeof(nr_samples));
+   _mesa_sha1_update(&sha, &blend_desc, sizeof(blend_desc));
+   _mesa_sha1_update(&sha, &view_mask, sizeof(view_mask));
+   _mesa_sha1_update(&sha, &pushable, sizeof(pushable));
+   _mesa_sha1_update(&sha, &fixed_var, sizeof(fixed_var));
+   unsigned char digest[20];
+   _mesa_sha1_final(&sha, digest);
+   _mesa_sha1_format(hex, digest);
+   blob_finish(&b);
+}
+
+static bool
+herolte_mid_load(const char *path, struct pan_shader_info *info, struct util_dynarray *binary)
+{
+   FILE *f = fopen(path, "rb");
+   if (!f)
+      return false;
+   struct herolte_mid_hdr hdr;
+   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != 0x484d4944u || hdr.version != 1 ||
+       hdr.info_size != sizeof(*info) || hdr.bin_size > (32u << 20)) {
+      fclose(f);
+      return false;
+   }
+   struct pan_shader_info tmp_info;
+   if (fread(&tmp_info, sizeof(tmp_info), 1, f) != 1) {
+      fclose(f);
+      return false;
+   }
+   uint8_t *buf = hdr.bin_size ? malloc(hdr.bin_size) : NULL;
+   if (hdr.bin_size && (!buf || fread(buf, 1, hdr.bin_size, f) != hdr.bin_size)) {
+      free(buf);
+      fclose(f);
+      return false;
+   }
+   fclose(f);
+   memcpy(info, &tmp_info, sizeof(*info));
+   if (hdr.bin_size) {
+      memcpy(util_dynarray_grow(binary, uint8_t, hdr.bin_size), buf, hdr.bin_size);
+      free(buf);
+   }
+   return true;
+}
+
+static bool
+herolte_mid_store(const char *dir, const char *hex, const struct pan_shader_info *info,
+                  const struct util_dynarray *binary)
+{
+   herolte_mkdir_p(dir);
+   char tmp[640], dst[640];
+   snprintf(tmp, sizeof(tmp), "%s/%s.mid.tmp.%d", dir, hex, (int)getpid());
+   snprintf(dst, sizeof(dst), "%s/%s.mid", dir, hex);
+   FILE *f = fopen(tmp, "wb");
+   if (!f)
+      return false;
+   struct herolte_mid_hdr hdr = { 0x484d4944u, 1u, (uint32_t)sizeof(*info), (uint32_t)binary->size };
+   bool ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+             fwrite(info, sizeof(*info), 1, f) == 1 &&
+             (binary->size == 0 || fwrite(binary->data, 1, binary->size, f) == binary->size);
+   if (fclose(f) != 0)
+      ok = false;
+   if (ok && rename(tmp, dst) == 0)
+      return true;
+   unlink(tmp);
+   return false;
+}
 
 void
 midgard_compile_shader_nir(nir_shader *nir,
@@ -1287,6 +1404,9 @@ midgard_compile_shader_nir(nir_shader *nir,
    midgard_debug = debug_get_option_midgard_debug();
    int64_t herolte_t0 = os_time_get_nano(), herolte_t1, herolte_t2, herolte_t3, herolte_t4;   /* HEROLTE: timing */
    unsigned herolte_mir_rounds = 0, herolte_nir = 0;
+   bool herolte_cache_on = false;
+   const char *herolte_cache_dir = NULL;
+   char herolte_hex[41] = "";
 ''')
 change('Midgard timing: after NIR', '../../panfrost/midgard/midgard_compile.c',
        '''   /* Optimisation passes */
@@ -1301,6 +1421,23 @@ change('Midgard timing: after NIR', '../../panfrost/midgard/midgard_compile.c',
             herolte_nir++;
       }
    }
+   if (!getenv("HERO_MID_CACHE_DISABLE") && (herolte_nir >= 200 || getenv("HERO_MID_CACHE_ALL"))) {
+      herolte_cache_dir = getenv("HERO_MID_CACHE_DIR");
+      if (!herolte_cache_dir || !herolte_cache_dir[0])
+         herolte_cache_dir = "/private/var/mobile/Library/Caches/herolte-mesa";
+      herolte_mid_key(nir, inputs, herolte_hex);
+      herolte_cache_on = true;
+      char herolte_p1[640], herolte_p2[640];
+      snprintf(herolte_p1, sizeof(herolte_p1), "%s/%s.mid", herolte_cache_dir, herolte_hex);
+      snprintf(herolte_p2, sizeof(herolte_p2), "/private/var/herolte/midcache/%s.mid", herolte_hex);
+      if (herolte_mid_load(herolte_p1, info, binary) || herolte_mid_load(herolte_p2, info, binary)) {
+         fprintf(stderr, "HEROLTE midcache: HIT %s (%u NIR, %u B, %.2f ms)\\n",
+                 herolte_hex, herolte_nir, binary->size, (os_time_get_nano() - herolte_t0) / 1e6);
+         _mesa_hash_table_u64_destroy(ctx->ssa_constants);
+         ralloc_free(ctx);
+         return;
+      }
+   }
 ''')
 change('Midgard timing: MIR rounds', '../../panfrost/midgard/midgard_compile.c',
        '''   do {
@@ -1312,6 +1449,36 @@ change('Midgard timing: MIR rounds', '../../panfrost/midgard/midgard_compile.c',
       progress = false;
       progress |= midgard_opt_dead_code_eliminate(ctx);
 ''')
+change('Midgard MIR round cap', '../../panfrost/midgard/midgard_compile.c',
+       '''      mir_foreach_block(ctx, _block) {
+         midgard_block *block = (midgard_block *)_block;
+         progress |= midgard_opt_copy_prop(ctx, block);
+         progress |= midgard_opt_combine_projection(ctx, block);
+         progress |= midgard_opt_varying_projection(ctx, block);
+      }
+   } while (progress);
+''',
+       '''      mir_foreach_block(ctx, _block) {
+         midgard_block *block = (midgard_block *)_block;
+         progress |= midgard_opt_copy_prop(ctx, block);
+         progress |= midgard_opt_combine_projection(ctx, block);
+         progress |= midgard_opt_varying_projection(ctx, block);
+      }
+   } while (progress && !(herolte_nir > 8000 && herolte_mir_rounds >= 3));
+''')
+change('Midgard cache store', '../../panfrost/midgard/midgard_compile.c',
+       '''   _mesa_hash_table_u64_destroy(ctx->ssa_constants);
+   ralloc_free(ctx);
+}''',
+       '''   if (herolte_cache_on && binary->size > 0) {
+      if (herolte_mid_store(herolte_cache_dir, herolte_hex, info, binary))
+         fprintf(stderr, "HEROLTE midcache: STORE %s (%u NIR, %u B, %.2f s)\\n",
+                 herolte_hex, herolte_nir, binary->size, (os_time_get_nano() - herolte_t0) / 1e9);
+   }
+
+   _mesa_hash_table_u64_destroy(ctx->ssa_constants);
+   ralloc_free(ctx);
+}''')
 change('Midgard timing: line', '../../panfrost/midgard/midgard_compile.c',
        '''   /* Schedule! */
    midgard_schedule_program(ctx);
@@ -2445,5 +2612,201 @@ change('point coord as a varying: pass', 'air_metal.c',
                &herolte_pc);
    }
 ''')
+
+# 31. mir_create_dependency_graph + schedule_block: upstream allocated last_read[node_count*16] and
+# last_write[node_count*16] (15 MB x 3133 blocks = 48 GB of calloc/init/fini/free on A2Xghfc = 84 s on S7!).
+# Remap only the temps actually referenced in this block to 0..local_n-1 (~500x smaller, bit-for-bit identical)
+# and reuse the per-thread liveness scratch buffer across blocks.
+replace_function('Midgard schedule: sparse dep graph', '../../panfrost/midgard/midgard_schedule.c',
+                 'mir_create_dependency_graph(midgard_instruction **instructions, unsigned count,\n                            unsigned node_count)\n{',
+                 '''static void
+mir_create_dependency_graph(midgard_instruction **instructions, unsigned count,
+                            unsigned node_count)
+{
+   static __thread uint32_t *herolte_map = NULL;
+   static __thread unsigned herolte_map_cap = 0;
+   if (node_count > herolte_map_cap) {
+      unsigned ncap = MAX2(node_count, herolte_map_cap * 2);
+      free(herolte_map);
+      herolte_map = malloc(ncap * sizeof(uint32_t));
+      memset(herolte_map, 0xff, ncap * sizeof(uint32_t));
+      herolte_map_cap = ncap;
+   }
+
+   unsigned max_local = count * (1 + MIR_SRC_COUNT);
+   uint32_t *used = malloc(MAX2(max_local, 1u) * sizeof(uint32_t));
+   unsigned local_n = 0;
+
+   for (unsigned i = 0; i < count; ++i) {
+      unsigned dest = instructions[i]->dest;
+      if (dest < node_count && herolte_map[dest] == ~0u) {
+         herolte_map[dest] = local_n;
+         used[local_n++] = dest;
+      }
+      mir_foreach_src(instructions[i], s) {
+         unsigned src = instructions[i]->src[s];
+         if (src < node_count && herolte_map[src] == ~0u) {
+            herolte_map[src] = local_n;
+            used[local_n++] = src;
+         }
+      }
+   }
+
+   size_t sz = (size_t)local_n * BYTE_COUNT;
+
+   struct util_dynarray *last_read = sz ? calloc(sizeof(struct util_dynarray), sz) : NULL;
+   struct util_dynarray *last_write = sz ? calloc(sizeof(struct util_dynarray), sz) : NULL;
+
+   for (unsigned i = 0; i < sz; ++i) {
+      util_dynarray_init(&last_read[i], NULL);
+      util_dynarray_init(&last_write[i], NULL);
+   }
+
+   /* Initialize dependency graph */
+   for (unsigned i = 0; i < count; ++i) {
+      instructions[i]->dependents =
+         calloc(BITSET_WORDS(count), sizeof(BITSET_WORD));
+
+      instructions[i]->nr_dependencies = 0;
+   }
+
+   unsigned prev_ldst[3] = {~0, ~0, ~0};
+
+   /* Populate dependency graph */
+   for (signed i = count - 1; i >= 0; --i) {
+      if (instructions[i]->compact_branch)
+         continue;
+
+      unsigned dest = instructions[i]->dest;
+      unsigned mask = mir_bytemask(instructions[i]);
+
+      mir_foreach_src((*instructions), s) {
+         unsigned src = instructions[i]->src[s];
+
+         if (src < node_count) {
+            unsigned readmask =
+               mir_bytemask_of_read_components(instructions[i], src);
+            add_dependency(last_write, herolte_map[src], readmask, instructions, i);
+         }
+      }
+
+      /* Create a list of dependencies for each type of load/store
+       * instruction to prevent reordering. */
+      if (instructions[i]->type == TAG_LOAD_STORE_4 &&
+          load_store_opcode_props[instructions[i]->op].props & LDST_ADDRESS) {
+
+         unsigned type = instructions[i]->load_store.arg_reg |
+                         instructions[i]->load_store.arg_comp;
+
+         unsigned idx;
+         switch (type) {
+         case LDST_SHARED:
+            idx = 0;
+            break;
+         case LDST_SCRATCH:
+            idx = 1;
+            break;
+         default:
+            idx = 2;
+            break;
+         }
+
+         unsigned prev = prev_ldst[idx];
+
+         if (prev != ~0) {
+            BITSET_WORD *dependents = instructions[prev]->dependents;
+
+            /* Already have the dependency */
+            if (BITSET_TEST(dependents, i))
+               continue;
+
+            BITSET_SET(dependents, i);
+            instructions[i]->nr_dependencies++;
+         }
+
+         prev_ldst[idx] = i;
+      }
+
+      if (dest < node_count) {
+         unsigned ld = herolte_map[dest];
+         add_dependency(last_read, ld, mask, instructions, i);
+         add_dependency(last_write, ld, mask, instructions, i);
+         mark_access(last_write, ld, mask, i);
+      }
+
+      mir_foreach_src((*instructions), s) {
+         unsigned src = instructions[i]->src[s];
+
+         if (src < node_count) {
+            unsigned readmask =
+               mir_bytemask_of_read_components(instructions[i], src);
+            mark_access(last_read, herolte_map[src], readmask, i);
+         }
+      }
+   }
+
+   /* If there is a branch, all instructions depend on it, as interblock
+    * execution must be purely in-order */
+
+   if (instructions[count - 1]->compact_branch) {
+      BITSET_WORD *dependents = instructions[count - 1]->dependents;
+
+      for (signed i = count - 2; i >= 0; --i) {
+         if (BITSET_TEST(dependents, i))
+            continue;
+
+         BITSET_SET(dependents, i);
+         instructions[i]->nr_dependencies++;
+      }
+   }
+
+   /* Free the intermediate structures */
+   for (unsigned i = 0; i < sz; ++i) {
+      util_dynarray_fini(&last_read[i]);
+      util_dynarray_fini(&last_write[i]);
+   }
+
+   free(last_read);
+   free(last_write);
+   for (unsigned i = 0; i < local_n; ++i)
+      herolte_map[used[i]] = ~0u;
+   free(used);
+}
+''')
+change('Midgard schedule: reuse liveness buffer', '../../panfrost/midgard/midgard_schedule.c',
+       '''   /* Allocate the worklist */
+   size_t sz = BITSET_WORDS(len) * sizeof(BITSET_WORD);
+   BITSET_WORD *worklist = calloc(sz, 1);
+   uint16_t *liveness = calloc(node_count, 2);
+   mir_initialize_worklist(worklist, instructions, len);''',
+       '''   /* Allocate the worklist (HEROLTE: reuse liveness buffer across blocks) */
+   size_t sz = BITSET_WORDS(len) * sizeof(BITSET_WORD);
+   BITSET_WORD *worklist = calloc(sz, 1);
+   static __thread uint16_t *herolte_sched_live = NULL;
+   static __thread unsigned herolte_sched_cap = 0;
+   if (node_count > herolte_sched_cap) {
+      unsigned ncap = MAX2(node_count, herolte_sched_cap * 2);
+      free(herolte_sched_live);
+      herolte_sched_live = calloc(ncap, sizeof(uint16_t));
+      herolte_sched_cap = ncap;
+   }
+   uint16_t *liveness = herolte_sched_live;
+   mir_initialize_worklist(worklist, instructions, len);''')
+change('Midgard schedule: clear liveness buffer', '../../panfrost/midgard/midgard_schedule.c',
+       '''   free(instructions); /* Allocated by flatten_mir() */
+   free(worklist);
+   free(liveness);
+}''',
+       '''   for (unsigned i = 0; i < len; ++i) {
+      if (instructions[i]->dest < node_count)
+         liveness[instructions[i]->dest] = 0;
+      mir_foreach_src(instructions[i], s) {
+         if (instructions[i]->src[s] < node_count)
+            liveness[instructions[i]->src[s]] = 0;
+      }
+   }
+   free(instructions); /* Allocated by flatten_mir() */
+   free(worklist);
+}''')
 
 print('air-herolte: ' + ', '.join(done))

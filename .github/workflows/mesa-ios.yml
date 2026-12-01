@@ -59,3 +59,72 @@ jobs:
         with:
           name: mesa-ios
           path: out/
+
+  midcomp-macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deps
+        run: |
+          brew install meson ninja bison pkg-config || true
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q mako pyyaml packaging setuptools meson
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+      - name: Build host hero-midcomp (macOS x86_64)
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/midcomp-work"
+          mkdir -p "$WORK" out-host
+          cd "$WORK"
+          git clone -q --depth 1 --branch mesa-25.0.7 https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          python3 "$GITHUB_WORKSPACE/gpu/mesa/patch-mesa.py" mesa
+          git init -q scion && git -C scion sparse-checkout set tools/mesa
+          git -C scion fetch -q --depth 1 --filter=blob:none https://github.com/Scion-Project/hackios-xnu-kernel a6f4bc38aa244359cd365c976244a88c9d6b3304
+          git -C scion checkout -q FETCH_HEAD
+          git init -q b2l && git -C b2l sparse-checkout set userspace/mesa/air-b2l
+          git -C b2l fetch -q --depth 1 --filter=blob:none https://github.com/malthiscode/ios-b1lte 046d01e232af686cd68b65d08487e7e9d1a1028b
+          git -C b2l checkout -q FETCH_HEAD
+          rm -rf mesa/src/compiler/air
+          cp -R scion/tools/mesa/air mesa/src/compiler/air
+          patch -s -d mesa -p1 < scion/tools/mesa/air-frontend.patch
+          patch -s -d mesa -p1 < scion/tools/mesa/air-metal.patch
+          python3 b2l/userspace/mesa/air-b2l/apply.py mesa/src/compiler/air
+          python3 "$GITHUB_WORKSPACE/gpu/mesa/air-herolte.py" mesa/src/compiler/air
+          cd mesa
+          meson setup build-host --buildtype=release -Db_ndebug=true \
+            -Dgallium-drivers=softpipe -Dvulkan-drivers= -Dllvm=disabled \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dplatforms= \
+            -Dopengl=true -Dgles1=disabled -Dgles2=disabled -Dshared-glapi=disabled \
+            -Dshader-cache=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled \
+            -Dxmlconfig=disabled -Dbuild-tests=false -Dglvnd=disabled -Dlmsensors=disabled \
+            -Dgallium-opencl=disabled -Dgallium-rusticl=false -Dgallium-xa=disabled \
+            -Dgallium-vdpau=disabled -Dgallium-va=disabled -Dtools=panfrost -Dperfetto=false
+          ninja -C build-host \
+            src/compiler/air/libair.a \
+            src/panfrost/midgard/libpanfrost_midgard.a \
+            src/panfrost/util/libpanfrost_util.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/util/blake3/libblake3.a
+          clang -O2 -Wall \
+            -I include -I src -I src/compiler -I src/compiler/nir -I src/panfrost -I src/panfrost/midgard -I src/panfrost/util \
+            -I build-host/src/compiler/nir -I build-host/src/util \
+            "$GITHUB_WORKSPACE/gpu/mesa/hero-midcomp.c" \
+            build-host/src/compiler/air/libair.a \
+            build-host/src/panfrost/midgard/libpanfrost_midgard.a \
+            build-host/src/panfrost/util/libpanfrost_util.a \
+            build-host/src/compiler/nir/libnir.a \
+            build-host/src/compiler/libcompiler.a \
+            build-host/src/util/libmesa_util.a \
+            build-host/src/util/blake3/libblake3.a \
+            -lm -lz -lpthread -o "$GITHUB_WORKSPACE/out-host/hero-midcomp"
+          file "$GITHUB_WORKSPACE/out-host/hero-midcomp"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: hero-midcomp-macos
+          path: out-host/hero-midcomp

@@ -1763,29 +1763,130 @@ lcra_count_constraints(struct lcra_state *l, unsigned i)
 }
 ''')
 
-# 29. Midgard's liveness, which every RA round recomputes: with LCRA's matrix gone (28) it was 60 % of A2Xghfc's RA
-# on the PC. Its worklist is a pointer-hashed set, so blocks come off it in no useful order and a backward analysis
-# over ~3 300 blocks of ~11 000 nodes (a 22 KB array a block, in and out) takes many more block updates than it needs,
-# each allocating a fresh array. Whole passes in reverse program order instead, until a pass changes nothing (the
-# same fixed point: live_out only grows, each block is recomputed from it), with one scratch array.
+# 29. Midgard's liveness, which every RA round recomputes: sparse gen/kill summary + dirty-block fixed point +
+# reusable thread-local slab (zero 132 MB calloc/madvise churn and zero dense 10k-node memcmp/memcpy passes).
+replace_function('Midgard liveness: gen', '../../panfrost/util/pan_liveness.c',
+                 'pan_liveness_gen(uint16_t *live, unsigned node, unsigned max, uint16_t mask)\n{',
+                 '''typedef struct {
+   uint32_t node;
+   uint16_t mask;
+} herolte_live_entry;
+
+typedef struct {
+   herolte_live_entry *entries;
+   uint32_t count;
+   uint32_t cap;
+} herolte_live_list;
+
+static _Thread_local struct {
+   bool active;
+   uint16_t *gen;
+   uint16_t *kill;
+   uint8_t *touched;
+   uint32_t *tlist;
+   uint32_t tn;
+} herolte_lrec;
+
+static _Thread_local struct {
+   uint16_t *slab;
+   size_t cap;
+   uint32_t *dirty_off;
+   size_t dirty_n;
+   size_t dirty_cap;
+   bool in_use;
+   struct list_head *owner;
+   void *sentinel;
+} herolte_lslab;
+
+static void
+herolte_slab_clear_dirty(void)
+{
+   for (size_t i = 0; i < herolte_lslab.dirty_n; i++)
+      herolte_lslab.slab[herolte_lslab.dirty_off[i]] = 0;
+   herolte_lslab.dirty_n = 0;
+}
+
+static void
+herolte_slab_release(void *ptr)
+{
+   if (herolte_lslab.in_use && herolte_lslab.sentinel == ptr) {
+      herolte_slab_clear_dirty();
+      herolte_lslab.in_use = false;
+      herolte_lslab.owner = NULL;
+      herolte_lslab.sentinel = NULL;
+   }
+}
+
+static inline void
+herolte_slab_or(size_t off, uint16_t val)
+{
+   if (!herolte_lslab.slab[off]) {
+      if (herolte_lslab.dirty_n == herolte_lslab.dirty_cap) {
+         herolte_lslab.dirty_cap = herolte_lslab.dirty_cap ? herolte_lslab.dirty_cap * 2 : 65536;
+         herolte_lslab.dirty_off = realloc(herolte_lslab.dirty_off, herolte_lslab.dirty_cap * sizeof(uint32_t));
+      }
+      herolte_lslab.dirty_off[herolte_lslab.dirty_n++] = (uint32_t)off;
+   }
+   herolte_lslab.slab[off] |= val;
+}
+
+void
+pan_liveness_gen(uint16_t *live, unsigned node, unsigned max, uint16_t mask)
+{
+   if (node >= max || !mask)
+      return;
+
+   if (herolte_lrec.active) {
+      if (!herolte_lrec.touched[node]) {
+         herolte_lrec.touched[node] = 1;
+         herolte_lrec.tlist[herolte_lrec.tn++] = node;
+      }
+      herolte_lrec.gen[node] |= mask;
+      return;
+   }
+
+   live[node] |= mask;
+}
+''')
+replace_function('Midgard liveness: kill', '../../panfrost/util/pan_liveness.c',
+                 'pan_liveness_kill(uint16_t *live, unsigned node, unsigned max, uint16_t mask)\n{',
+                 '''void
+pan_liveness_kill(uint16_t *live, unsigned node, unsigned max, uint16_t mask)
+{
+   if (node >= max || !mask)
+      return;
+
+   if (herolte_lrec.active) {
+      if (!herolte_lrec.touched[node]) {
+         herolte_lrec.touched[node] = 1;
+         herolte_lrec.tlist[herolte_lrec.tn++] = node;
+      }
+      herolte_lrec.gen[node] &= ~mask;
+      herolte_lrec.kill[node] |= mask;
+      return;
+   }
+
+   live[node] &= ~mask;
+}
+''')
+replace_function('Midgard liveness: live out', '../../panfrost/util/pan_liveness.c',
+                 'liveness_block_live_out(pan_block *blk, unsigned temp_count)\n{',
+                 '''static uint32_t
+herolte_blk_find(pan_block **ht_k, uint32_t *ht_v, uint32_t ht_mask, pan_block *key)
+{
+   uintptr_t h = ((uintptr_t)key >> 4) * 2654435761u;
+   uint32_t slot = (uint32_t)h & ht_mask;
+   while (ht_k[slot] != NULL) {
+      if (ht_k[slot] == key)
+         return ht_v[slot];
+      slot = (slot + 1) & ht_mask;
+   }
+   return ~0u;
+}
+''')
 replace_function('Midgard liveness: block update', '../../panfrost/util/pan_liveness.c',
                  'liveness_block_update(pan_block *blk, unsigned temp_count,',
-                 '''static bool
-liveness_block_update(pan_block *blk, unsigned temp_count,
-                      pan_liveness_update callback, uint16_t *live)
-{
-   /* HEROLTE: into a scratch array, copied to live_in only when it changed */
-   liveness_block_live_out(blk, temp_count);
-   memcpy(live, blk->live_out, temp_count * sizeof(uint16_t));
-
-   pan_foreach_instr_in_block_rev(blk, ins)
-      callback(live, (void *)ins, temp_count);
-
-   if (!memcmp(blk->live_in, live, temp_count * sizeof(uint16_t)))
-      return false;
-   memcpy(blk->live_in, live, temp_count * sizeof(uint16_t));
-   return true;
-}
+                 '''/* HEROLTE: liveness_block_update superseded by sparse fixed point in pan_compute_liveness */
 ''')
 replace_function('Midgard liveness: passes', '../../panfrost/util/pan_liveness.c',
                  'pan_compute_liveness(struct list_head *blocks, unsigned temp_count,',
@@ -1793,30 +1894,305 @@ replace_function('Midgard liveness: passes', '../../panfrost/util/pan_liveness.c
 pan_compute_liveness(struct list_head *blocks, unsigned temp_count,
                      pan_liveness_update callback)
 {
-   /* HEROLTE: passes over the blocks in reverse program order until nothing changes */
    pan_free_liveness(blocks);
+   if (list_is_empty(blocks))
+      return;
 
+   uint32_t nblocks = 0;
+   pan_block *first_blk = NULL;
    list_for_each_entry(pan_block, block, blocks, link) {
-      block->live_in = rzalloc_array(block, uint16_t, temp_count);
-      block->live_out = rzalloc_array(block, uint16_t, temp_count);
+      if (!first_blk)
+         first_blk = block;
+      nblocks++;
    }
 
-   uint16_t *live = malloc(MAX2(temp_count, 1) * sizeof(uint16_t));
+   if (temp_count == 0) {
+      list_for_each_entry(pan_block, block, blocks, link) {
+         block->live_in = rzalloc_array(block, uint16_t, 1);
+         block->live_out = rzalloc_array(block, uint16_t, 1);
+      }
+      return;
+   }
+
+   /* Map pan_block* -> dense index 0..nblocks-1 */
+   pan_block **blks = malloc(nblocks * sizeof(pan_block *));
+   uint32_t ht_sz = 16;
+   while (ht_sz < nblocks * 2)
+      ht_sz <<= 1;
+   uint32_t ht_mask = ht_sz - 1;
+   pan_block **ht_k = calloc(ht_sz, sizeof(pan_block *));
+   uint32_t *ht_v = malloc(ht_sz * sizeof(uint32_t));
+   uint32_t bi = 0;
+   list_for_each_entry(pan_block, block, blocks, link) {
+      blks[bi] = block;
+      uintptr_t h = ((uintptr_t)block >> 4) * 2654435761u;
+      uint32_t slot = (uint32_t)h & ht_mask;
+      while (ht_k[slot] != NULL)
+         slot = (slot + 1) & ht_mask;
+      ht_k[slot] = block;
+      ht_v[slot] = bi;
+      bi++;
+   }
+
+   herolte_live_list *bgen = calloc(nblocks, sizeof(herolte_live_list));
+   herolte_live_list *bkill = calloc(nblocks, sizeof(herolte_live_list));
+   herolte_live_list *blive = calloc(nblocks, sizeof(herolte_live_list));
+   uint16_t *sg = calloc(temp_count, sizeof(uint16_t));
+   uint16_t *sk = calloc(temp_count, sizeof(uint16_t));
+   uint8_t *seen = calloc(temp_count, 1);
+   uint32_t *tlist = malloc(temp_count * sizeof(uint32_t));
+
+   /* Phase 1: summarize gen/kill per block in one linear pass */
+   herolte_lrec.active = true;
+   herolte_lrec.gen = sg;
+   herolte_lrec.kill = sk;
+   herolte_lrec.touched = seen;
+   herolte_lrec.tlist = tlist;
+   for (uint32_t b = 0; b < nblocks; b++) {
+      pan_block *blk = blks[b];
+      herolte_lrec.tn = 0;
+      pan_foreach_instr_in_block_rev(blk, ins)
+         callback(NULL, (void *)ins, temp_count);
+      uint32_t ng = 0, nk = 0;
+      for (uint32_t i = 0; i < herolte_lrec.tn; i++) {
+         uint32_t n = tlist[i];
+         if (sg[n]) ng++;
+         if (sk[n]) nk++;
+      }
+      if (ng) {
+         bgen[b].entries = malloc(ng * sizeof(herolte_live_entry));
+         bgen[b].count = bgen[b].cap = ng;
+         blive[b].entries = malloc(ng * sizeof(herolte_live_entry));
+         blive[b].count = blive[b].cap = ng;
+      }
+      if (nk) {
+         bkill[b].entries = malloc(nk * sizeof(herolte_live_entry));
+         bkill[b].count = bkill[b].cap = nk;
+      }
+      uint32_t gi = 0, ki = 0;
+      for (uint32_t i = 0; i < herolte_lrec.tn; i++) {
+         uint32_t n = tlist[i];
+         if (sg[n]) {
+            bgen[b].entries[gi] = (herolte_live_entry){ n, sg[n] };
+            blive[b].entries[gi] = (herolte_live_entry){ n, sg[n] };
+            gi++;
+         }
+         if (sk[n])
+            bkill[b].entries[ki++] = (herolte_live_entry){ n, sk[n] };
+         sg[n] = 0;
+         sk[n] = 0;
+         seen[n] = 0;
+      }
+   }
+   herolte_lrec.active = false;
+
+   /* Phase 2: sparse fixed point in reverse program order over dirty blocks */
+   uint8_t *dirty = malloc(nblocks);
+   memset(dirty, 1, nblocks);
    bool progress;
    do {
       progress = false;
-      list_for_each_entry_rev(pan_block, blk, blocks, link)
-         progress |= liveness_block_update(blk, temp_count, callback, live);
+      for (int b = (int)nblocks - 1; b >= 0; b--) {
+         if (!dirty[b])
+            continue;
+         dirty[b] = 0;
+         pan_block *blk = blks[b];
+         uint32_t sn = 0;
+
+         pan_foreach_successor(blk, succ) {
+            uint32_t si = herolte_blk_find(ht_k, ht_v, ht_mask, succ);
+            if (si == ~0u)
+               continue;
+            herolte_live_entry *e = blive[si].entries;
+            uint32_t ec = blive[si].count;
+            for (uint32_t i = 0; i < ec; i++) {
+               uint32_t n = e[i].node;
+               if (!seen[n]) {
+                  seen[n] = 1;
+                  tlist[sn++] = n;
+               }
+               sg[n] |= e[i].mask;
+            }
+         }
+         for (uint32_t i = 0; i < bkill[b].count; i++) {
+            uint32_t n = bkill[b].entries[i].node;
+            if (seen[n])
+               sg[n] &= ~bkill[b].entries[i].mask;
+         }
+         for (uint32_t i = 0; i < bgen[b].count; i++) {
+            uint32_t n = bgen[b].entries[i].node;
+            if (!seen[n]) {
+               seen[n] = 1;
+               tlist[sn++] = n;
+            }
+            sg[n] |= bgen[b].entries[i].mask;
+         }
+
+         uint32_t nz = 0;
+         for (uint32_t i = 0; i < sn; i++)
+            if (sg[tlist[i]])
+               nz++;
+         bool changed = (nz != blive[b].count);
+         if (!changed) {
+            for (uint32_t i = 0; i < blive[b].count; i++) {
+               if (sg[blive[b].entries[i].node] != blive[b].entries[i].mask) {
+                  changed = true;
+                  break;
+               }
+            }
+         }
+         if (changed) {
+            if (nz > blive[b].cap) {
+               blive[b].cap = nz < 16 ? 16 : nz * 2;
+               blive[b].entries = realloc(blive[b].entries, blive[b].cap * sizeof(herolte_live_entry));
+            }
+            uint32_t oi = 0;
+            for (uint32_t i = 0; i < sn; i++) {
+               uint32_t n = tlist[i];
+               if (sg[n])
+                  blive[b].entries[oi++] = (herolte_live_entry){ n, sg[n] };
+            }
+            blive[b].count = oi;
+            progress = true;
+            pan_foreach_predecessor(blk, pred) {
+               uint32_t pi = herolte_blk_find(ht_k, ht_v, ht_mask, pred);
+               if (pi != ~0u)
+                  dirty[pi] = 1;
+            }
+         }
+         for (uint32_t i = 0; i < sn; i++) {
+            uint32_t n = tlist[i];
+            sg[n] = 0;
+            seen[n] = 0;
+         }
+      }
    } while (progress);
-   free(live);
+
+   /* Phase 3: materialize dense live_in/live_out into the reusable thread-local slab */
+   size_t need = (size_t)nblocks * 2 * (size_t)temp_count;
+   bool use_slab = !herolte_lslab.in_use && need <= 0xffffffffu;
+   if (use_slab) {
+      herolte_slab_clear_dirty();
+      if (need > herolte_lslab.cap) {
+         free(herolte_lslab.slab);
+         herolte_lslab.slab = calloc(need, sizeof(uint16_t));
+         herolte_lslab.cap = need;
+      }
+      herolte_lslab.in_use = true;
+      herolte_lslab.owner = blocks;
+      void *parent = ralloc_parent(first_blk);
+      herolte_lslab.sentinel = ralloc_size(parent ? parent : first_blk, 1);
+      ralloc_set_destructor(herolte_lslab.sentinel, herolte_slab_release);
+      for (uint32_t b = 0; b < nblocks; b++) {
+         pan_block *blk = blks[b];
+         size_t off_in = ((size_t)b * 2) * temp_count;
+         size_t off_out = ((size_t)b * 2 + 1) * temp_count;
+         blk->live_in = herolte_lslab.slab + off_in;
+         blk->live_out = herolte_lslab.slab + off_out;
+         for (uint32_t i = 0; i < blive[b].count; i++)
+            herolte_slab_or(off_in + blive[b].entries[i].node, blive[b].entries[i].mask);
+         pan_foreach_successor(blk, succ) {
+            uint32_t si = herolte_blk_find(ht_k, ht_v, ht_mask, succ);
+            if (si == ~0u)
+               continue;
+            herolte_live_entry *e = blive[si].entries;
+            uint32_t ec = blive[si].count;
+            for (uint32_t i = 0; i < ec; i++)
+               herolte_slab_or(off_out + e[i].node, e[i].mask);
+         }
+      }
+   } else {
+      for (uint32_t b = 0; b < nblocks; b++) {
+         pan_block *blk = blks[b];
+         blk->live_in = rzalloc_array(blk, uint16_t, temp_count);
+         blk->live_out = rzalloc_array(blk, uint16_t, temp_count);
+         for (uint32_t i = 0; i < blive[b].count; i++)
+            blk->live_in[blive[b].entries[i].node] = blive[b].entries[i].mask;
+         pan_foreach_successor(blk, succ) {
+            uint32_t si = herolte_blk_find(ht_k, ht_v, ht_mask, succ);
+            if (si == ~0u)
+               continue;
+            herolte_live_entry *e = blive[si].entries;
+            uint32_t ec = blive[si].count;
+            for (uint32_t i = 0; i < ec; i++)
+               blk->live_out[e[i].node] |= e[i].mask;
+         }
+      }
+   }
+
+   for (uint32_t b = 0; b < nblocks; b++) {
+      free(bgen[b].entries);
+      free(bkill[b].entries);
+      free(blive[b].entries);
+   }
+   free(bgen);
+   free(bkill);
+   free(blive);
+   free(dirty);
+   free(sg);
+   free(sk);
+   free(seen);
+   free(tlist);
+   free(ht_k);
+   free(ht_v);
+   free(blks);
+}
+''')
+replace_function('Midgard liveness: free', '../../panfrost/util/pan_liveness.c',
+                 'pan_free_liveness(struct list_head *blocks)\n{',
+                 '''void
+pan_free_liveness(struct list_head *blocks)
+{
+   if (herolte_lslab.in_use && herolte_lslab.owner == blocks) {
+      void *s = herolte_lslab.sentinel;
+      herolte_slab_clear_dirty();
+      herolte_lslab.in_use = false;
+      herolte_lslab.owner = NULL;
+      herolte_lslab.sentinel = NULL;
+      if (s)
+         ralloc_free(s);
+      list_for_each_entry(pan_block, block, blocks, link) {
+         block->live_in = NULL;
+         block->live_out = NULL;
+      }
+      return;
+   }
+   list_for_each_entry(pan_block, block, blocks, link) {
+      if (block->live_in)
+         ralloc_free(block->live_in);
+
+      if (block->live_out)
+         ralloc_free(block->live_out);
+
+      block->live_in = NULL;
+      block->live_out = NULL;
+   }
 }
 ''')
 
-# 30. mir_compute_interference, every RA round: for each instruction with a destination it scanned all temp_count
-# nodes for the live ones (A2Xghfc: ~30 000 instructions x ~11 000 nodes a round). The live nodes are kept as a list
-# as well, and only the destination and sources an instruction's liveness update touches are re-checked.
+# 30. mir_compute_interference, every RA round: hoist scratch buffers outside mir_foreach_block (eliminating 1.4M
+# mem_dup/malloc/free calls), scan live_out 4x uint16_t at a time via uint64_t, and keep live nodes as a compact list.
+change('Midgard interference: hoist buffers', '../../panfrost/midgard/midgard_ra.c',
+       '''   /* Now that every block has live_in/live_out computed, we can determine
+    * interference by walking each block linearly. Take live_out at the
+    * end of each block and walk the block backwards. */
+
+   mir_foreach_block(ctx, _blk) {''',
+       '''   /* Now that every block has live_in/live_out computed, we can determine
+    * interference by walking each block linearly. Take live_out at the
+    * end of each block and walk the block backwards. */
+   unsigned herolte_tc = MAX2(ctx->temp_count, 1);
+   uint16_t *live = calloc(herolte_tc, sizeof(uint16_t));
+   unsigned *herolte_list = malloc(herolte_tc * sizeof(unsigned));
+   unsigned *herolte_pos = malloc(herolte_tc * sizeof(unsigned));
+   memset(herolte_pos, 0xff, herolte_tc * sizeof(unsigned));
+
+   mir_foreach_block(ctx, _blk) {''')
 change('Midgard interference: live list', '../../panfrost/midgard/midgard_ra.c',
-       '''      mir_foreach_instr_in_block_rev(blk, ins) {
+       '''      uint16_t *live =
+         mem_dup(_blk->live_out, ctx->temp_count * sizeof(uint16_t));
+
+      mir_foreach_instr_in_block_rev(blk, ins) {
          /* Mark all registers live after the instruction as
           * interfering with the destination */
 
@@ -1848,15 +2224,33 @@ change('Midgard interference: live list', '../../panfrost/midgard/midgard_ra.c',
          /* Update live_in */
          mir_liveness_ins_update(live, ins, ctx->temp_count);
       }
-''',
-       '''      /* HEROLTE: the live nodes as a list too (herolte_list, position herolte_pos[node], ~0 when not in it) */
-      unsigned *herolte_list = malloc(MAX2(ctx->temp_count, 1) * sizeof(unsigned));
-      unsigned *herolte_pos = malloc(MAX2(ctx->temp_count, 1) * sizeof(unsigned));
+
+      free(live);
+   }
+}''',
+       '''      /* HEROLTE: 64-bit scan of live_out into reused live/list/pos buffers */
       unsigned herolte_n = 0;
-      for (unsigned i = 0; i < ctx->temp_count; ++i) {
-         herolte_pos[i] = live[i] ? herolte_n : ~0u;
-         if (live[i])
+      const uint16_t *lo = _blk->live_out;
+      unsigned i = 0;
+      for (; i + 4 <= ctx->temp_count; i += 4) {
+         uint64_t w;
+         memcpy(&w, lo + i, 8);
+         if (!w)
+            continue;
+         for (unsigned c = 0; c < 4; c++) {
+            if (lo[i + c]) {
+               live[i + c] = lo[i + c];
+               herolte_pos[i + c] = herolte_n;
+               herolte_list[herolte_n++] = i + c;
+            }
+         }
+      }
+      for (; i < ctx->temp_count; ++i) {
+         if (lo[i]) {
+            live[i] = lo[i];
+            herolte_pos[i] = herolte_n;
             herolte_list[herolte_n++] = i;
+         }
       }
 
       mir_foreach_instr_in_block_rev(blk, ins) {
@@ -1868,8 +2262,8 @@ change('Midgard interference: live list', '../../panfrost/midgard/midgard_ra.c',
          if (dest < ctx->temp_count) {
             unsigned mask = mir_bytemask(ins);
             for (unsigned k = 0; k < herolte_n; ++k) {
-               unsigned i = herolte_list[k];
-               lcra_add_node_interference(l, dest, mask, i, live[i]);
+               unsigned idx = herolte_list[k];
+               lcra_add_node_interference(l, dest, mask, idx, live[idx]);
             }
          }
 
@@ -1877,10 +2271,10 @@ change('Midgard interference: live list', '../../panfrost/midgard/midgard_ra.c',
           * clobber r0-r3. */
          if (ins->compact_branch && ins->writeout) {
             for (unsigned k = 0; k < herolte_n; ++k) {
-               unsigned i = herolte_list[k];
+               unsigned idx = herolte_list[k];
                for (unsigned j = 0; j < 4; j++) {
-                  lcra_add_node_interference(l, ctx->temp_count + j, 0xFFFF, i,
-                                             live[i]);
+                  lcra_add_node_interference(l, ctx->temp_count + j, 0xFFFF, idx,
+                                             live[idx]);
                }
             }
          }
@@ -1908,9 +2302,16 @@ change('Midgard interference: live list', '../../panfrost/midgard/midgard_ra.c',
             }
          }
       }
-      free(herolte_list);
-      free(herolte_pos);
-''')
+      for (unsigned k = 0; k < herolte_n; k++) {
+         unsigned node = herolte_list[k];
+         live[node] = 0;
+         herolte_pos[node] = ~0u;
+      }
+   }
+   free(herolte_list);
+   free(herolte_pos);
+   free(live);
+}''')
 
 # 23. AIR's discard_fragment is NIR demote, which Midgard's emit_intrinsic does not know ("Unhandled intrinsic demote"
 # three times in backboardd's main fragment shader, boot 26k7k: nothing emitted, the fragment kept). As ios-b1lte did

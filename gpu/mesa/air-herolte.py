@@ -1193,7 +1193,18 @@ change('Midgard RA: spills a round', '../../panfrost/midgard/midgard_ra.c',
    if (herolte_bc)
       herolte_classes = strtoul(herolte_bc, NULL, 0);
    herolte_midgard_ra_rounds = 0;
+   herolte_midgard_ra_failed = false;
 ''')
+change('Midgard RA: mark failed', '../../panfrost/midgard/midgard_ra.c',
+       '''         } else if (spill_node == -1) {
+            fprintf(stderr, "ERROR: Failed to choose spill node\\n");
+            lcra_free(l);
+            return;''',
+       '''         } else if (spill_node == -1) {
+            herolte_midgard_ra_failed = true;
+            fprintf(stderr, "ERROR: Failed to choose spill node\\n");
+            lcra_free(l);
+            return;''')
 change('Midgard RA: batch', '../../panfrost/midgard/midgard_ra.c',
        '''         } else {
             mir_spill_register(ctx, spill_node, l->spill_class, &spill_count);
@@ -1228,6 +1239,7 @@ change('Midgard RA: round count', '../../panfrost/midgard/midgard_ra.c',
 ''',
        '''#include <stdlib.h>
 unsigned herolte_midgard_ra_rounds;   /* HEROLTE: for midgard_compile.c's timing line */
+bool herolte_midgard_ra_failed;       /* HEROLTE: never cache a shader whose RA failed */
 
 /* HEROLTE: the k spillable nodes of the failed class with the most benefit -- lcra_get_best_spill_node's measure
  * (Chaitin's: constraints over cost + 1) -- best first, from one pass over the graph; how many were found */
@@ -1278,11 +1290,17 @@ midgard_compile_shader_nir(nir_shader *nir,
 ''',
        '''#include <unistd.h>
 #include <errno.h>
+#include <pthread.h>
 #include "compiler/nir/nir_serialize.h"
 #include "util/blob.h"
 #include "util/mesa-sha1.h"
 #include "util/os_time.h"
 extern unsigned herolte_midgard_ra_rounds;
+extern bool herolte_midgard_ra_failed;
+
+/* HEROLTE: serialize huge shader compiles so concurrent threads (e.g. backboardd 200% CPU) don't duplicate
+ * A2Xghfc work, overheat the SoC, or miss the cache hit produced by the first thread. */
+static pthread_mutex_t herolte_big_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* HEROLTE: portable Midgard compiled-shader cache (<sha1>.mid), independent of LC_UUID and host/device arch */
 struct herolte_mid_hdr {
@@ -1318,7 +1336,7 @@ herolte_mid_key(nir_shader *nir, const struct panfrost_compile_inputs *inputs, c
    nir_serialize(&b, nir, true);
    struct mesa_sha1 sha;
    _mesa_sha1_init(&sha);
-   _mesa_sha1_update(&sha, "herolte-midgard-v1", 18);
+   _mesa_sha1_update(&sha, "herolte-midgard-v2", 18);
    _mesa_sha1_update(&sha, b.data, b.size);
    uint32_t gpu_id = inputs->gpu_id;
    uint8_t flags[3] = { inputs->is_blend ? 1 : 0, inputs->is_blit ? 1 : 0, inputs->no_idvs ? 1 : 0 };
@@ -1405,6 +1423,7 @@ midgard_compile_shader_nir(nir_shader *nir,
    int64_t herolte_t0 = os_time_get_nano(), herolte_t1, herolte_t2, herolte_t3, herolte_t4;   /* HEROLTE: timing */
    unsigned herolte_mir_rounds = 0, herolte_nir = 0;
    bool herolte_cache_on = false;
+   bool herolte_locked = false;
    const char *herolte_cache_dir = NULL;
    char herolte_hex[41] = "";
 ''')
@@ -1421,6 +1440,10 @@ change('Midgard timing: after NIR', '../../panfrost/midgard/midgard_compile.c',
             herolte_nir++;
       }
    }
+   if (herolte_nir >= 200) {
+      pthread_mutex_lock(&herolte_big_lock);
+      herolte_locked = true;
+   }
    if (!getenv("HERO_MID_CACHE_DISABLE") && (herolte_nir >= 200 || getenv("HERO_MID_CACHE_ALL"))) {
       herolte_cache_dir = getenv("HERO_MID_CACHE_DIR");
       if (!herolte_cache_dir || !herolte_cache_dir[0])
@@ -1433,6 +1456,8 @@ change('Midgard timing: after NIR', '../../panfrost/midgard/midgard_compile.c',
       if (herolte_mid_load(herolte_p1, info, binary) || herolte_mid_load(herolte_p2, info, binary)) {
          fprintf(stderr, "HEROLTE midcache: HIT %s (%u NIR, %u B, %.2f ms)\\n",
                  herolte_hex, herolte_nir, binary->size, (os_time_get_nano() - herolte_t0) / 1e6);
+         if (herolte_locked)
+            pthread_mutex_unlock(&herolte_big_lock);
          _mesa_hash_table_u64_destroy(ctx->ssa_constants);
          ralloc_free(ctx);
          return;
@@ -1449,32 +1474,17 @@ change('Midgard timing: MIR rounds', '../../panfrost/midgard/midgard_compile.c',
       progress = false;
       progress |= midgard_opt_dead_code_eliminate(ctx);
 ''')
-change('Midgard MIR round cap', '../../panfrost/midgard/midgard_compile.c',
-       '''      mir_foreach_block(ctx, _block) {
-         midgard_block *block = (midgard_block *)_block;
-         progress |= midgard_opt_copy_prop(ctx, block);
-         progress |= midgard_opt_combine_projection(ctx, block);
-         progress |= midgard_opt_varying_projection(ctx, block);
-      }
-   } while (progress);
-''',
-       '''      mir_foreach_block(ctx, _block) {
-         midgard_block *block = (midgard_block *)_block;
-         progress |= midgard_opt_copy_prop(ctx, block);
-         progress |= midgard_opt_combine_projection(ctx, block);
-         progress |= midgard_opt_varying_projection(ctx, block);
-      }
-   } while (progress && !(herolte_nir > 8000 && herolte_mir_rounds >= 3));
-''')
 change('Midgard cache store', '../../panfrost/midgard/midgard_compile.c',
        '''   _mesa_hash_table_u64_destroy(ctx->ssa_constants);
    ralloc_free(ctx);
 }''',
-       '''   if (herolte_cache_on && binary->size > 0) {
+       '''   if (herolte_cache_on && !herolte_midgard_ra_failed && binary->size > 0) {
       if (herolte_mid_store(herolte_cache_dir, herolte_hex, info, binary))
          fprintf(stderr, "HEROLTE midcache: STORE %s (%u NIR, %u B, %.2f s)\\n",
                  herolte_hex, herolte_nir, binary->size, (os_time_get_nano() - herolte_t0) / 1e9);
    }
+   if (herolte_locked)
+      pthread_mutex_unlock(&herolte_big_lock);
 
    _mesa_hash_table_u64_destroy(ctx->ssa_constants);
    ralloc_free(ctx);
@@ -1520,7 +1530,7 @@ change('Midgard RA: program order', '../../panfrost/midgard/midgard_ra.c',
          *spilled = false;
          return l;
       }
-      if (!getenv("HERO_MIDGARD_TRY_BOTH")) {
+      if (l->spill_class == REG_CLASS_WORK && !getenv("HERO_MIDGARD_TRY_BOTH")) {
          *spilled = true;
          return l;
       }

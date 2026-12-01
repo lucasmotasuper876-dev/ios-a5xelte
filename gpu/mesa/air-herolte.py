@@ -1346,11 +1346,17 @@ change('Midgard RA: program order', '../../panfrost/midgard/midgard_ra.c',
 }''',
        '''   mir_compute_interference(ctx, l);
 
-   /* HEROLTE: first in program order, then lcra_solve's node order */
+   /* HEROLTE: program-order solver directly (skip redundant second lcra_solve on failing rounds unless TRY_BOTH=1) */
    const char *herolte_order = getenv("HERO_MIDGARD_RA_ORDER");
-   if (!(herolte_order && herolte_order[0] == '0') && herolte_solve_in_program_order(ctx, l)) {
-      *spilled = false;
-      return l;
+   if (!(herolte_order && herolte_order[0] == '0')) {
+      if (herolte_solve_in_program_order(ctx, l)) {
+         *spilled = false;
+         return l;
+      }
+      if (!getenv("HERO_MIDGARD_TRY_BOTH")) {
+         *spilled = true;
+         return l;
+      }
    }
    *spilled = !lcra_solve(l);
    return l;
@@ -1362,15 +1368,7 @@ allocate_registers(compiler_context *ctx, bool *spilled)
        '''#include <string.h>
 #include "util/bitset.h"
 
-/* HEROLTE: lcra.c's (exported by air-herolte 28) */
-static bool
-herolte_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i)
-{
-   return lcra_test_linear(l, solutions, i);
-}
-
-/* HEROLTE: lcra_solve, the nodes taken in order of first appearance in the (scheduled) program; on failure the
- * solutions are put back as they were (precoloured nodes only) and false is returned */
+/* HEROLTE: lcra.c's 1-pass bitmask node colorer (exported by air-herolte 28) */
 static bool
 herolte_solve_in_program_order(compiler_context *ctx, struct lcra_state *l)
 {
@@ -1401,26 +1399,9 @@ herolte_solve_in_program_order(compiler_context *ctx, struct lcra_state *l)
       if (l->solutions[step] != ~0 || l->alignment[step] == 0)
          continue;
 
-      unsigned _class = l->class[step];
-      unsigned class_start = l->class_start[_class];
-      unsigned BA = l->alignment[step];
-      unsigned shift = (BA & 0xffff) - 1;
-      unsigned bound = BA >> 16;
-      unsigned P = bound >> shift;
-      unsigned Q = l->modulus[step];
-      unsigned r_max = l->class_size[_class];
-      unsigned k_max = r_max >> shift;
-      unsigned m_max = k_max / P;
-      bool succ = false;
-
-      for (unsigned m = 0; m < m_max && !succ; ++m) {
-         for (unsigned q = 0; q < Q && !succ; ++q) {
-            l->solutions[step] = ((m * P + q) << shift) + class_start;
-            succ = herolte_test_linear(l, l->solutions, step);
-         }
-      }
-      if (!succ) {
+      if (!lcra_color_node(l, step)) {
          l->solutions[step] = ~0;
+         l->spill_class = l->class[step];
          ok = false;
       }
    }
@@ -1647,6 +1628,7 @@ change('LCRA lists: prototypes', '../../panfrost/util/lcra.h',
 
 /* HEROLTE: for midgard_ra.c */
 bool lcra_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i);
+bool lcra_color_node(struct lcra_state *l, unsigned step);
 unsigned lcra_count_constraints(struct lcra_state *l, unsigned i);
 ''')
 change('LCRA lists: alloc', '../../panfrost/util/lcra.c',
@@ -1698,11 +1680,37 @@ herolte_push(struct lcra_state *l, unsigned i, unsigned j, uint32_t mask)
    l->edge_merged[i] = false;
 }
 
-static int
-herolte_edge_cmp(const void *a, const void *b)
+static void
+herolte_sort_edges(struct lcra_edge *e, unsigned n)
 {
-   unsigned x = ((const struct lcra_edge *)a)->node, y = ((const struct lcra_edge *)b)->node;
-   return x < y ? -1 : x > y;
+   /* Inline shellsort/insertion sort: zero indirect function-pointer overhead */
+   if (n <= 24) {
+      for (unsigned i = 1; i < n; i++) {
+         struct lcra_edge key = e[i];
+         unsigned j = i;
+         while (j > 0 && e[j - 1].node > key.node) {
+            e[j] = e[j - 1];
+            j--;
+         }
+         e[j] = key;
+      }
+      return;
+   }
+   static const unsigned gaps[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
+   for (unsigned g = 0; g < 8; g++) {
+      unsigned gap = gaps[g];
+      if (gap >= n)
+         continue;
+      for (unsigned i = gap; i < n; i++) {
+         struct lcra_edge key = e[i];
+         unsigned j = i;
+         while (j >= gap && e[j - gap].node > key.node) {
+            e[j] = e[j - gap];
+            j -= gap;
+         }
+         e[j] = key;
+      }
+   }
 }
 
 /* HEROLTE: node i's pairs sorted, one per node (bits OR-ed), and their bits counted */
@@ -1714,7 +1722,7 @@ herolte_merge(struct lcra_state *l, unsigned i)
    struct lcra_edge *e = l->edges[i];
    unsigned n = l->edge_count[i], o = 0, count = 0;
    if (n > 1)
-      qsort(e, n, sizeof(*e), herolte_edge_cmp);
+      herolte_sort_edges(e, n);
    for (unsigned k = 0; k < n; k++) {
       if (o && e[o - 1].node == e[k].node)
          e[o - 1].mask |= e[k].mask;
@@ -1751,6 +1759,72 @@ lcra_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i)
          return false;
    }
    return true;
+}
+
+bool
+lcra_color_node(struct lcra_state *l, unsigned step)
+{
+   unsigned _class = l->class[step];
+   unsigned class_start = l->class_start[_class];
+   unsigned BA = l->alignment[step];
+   unsigned shift = (BA & 0xffff) - 1;
+   unsigned bound = BA >> 16;
+   unsigned P = bound >> shift;
+   unsigned Q = l->modulus[step];
+   unsigned r_max = l->class_size[_class];
+   unsigned k_max = r_max >> shift;
+   unsigned m_max = k_max / P;
+
+   if (r_max <= 256) {
+      herolte_merge(l, step);
+      uint64_t blocked[4] = { 0, 0, 0, 0 };
+      const struct lcra_edge *e = l->edges[step];
+      unsigned ec = l->edge_count[step];
+      unsigned *sol = l->solutions;
+
+      for (unsigned k = 0; k < ec; ++k) {
+         unsigned j = e[k].node;
+         unsigned sj = sol[j];
+         if (sj == ~0u)
+            continue;
+         int pos = (int)sj - (int)class_start;
+         if (pos < -15 || pos >= (int)r_max + 15)
+            continue;
+         uint32_t rev = __builtin_bitreverse32(e[k].mask) >> 1;
+         int lo = pos - 15;
+         if (lo < 0) {
+            rev >>= (-lo);
+            lo = 0;
+         }
+         if (!rev || (unsigned)lo >= r_max)
+            continue;
+         unsigned w = (unsigned)lo >> 6;
+         unsigned sh = (unsigned)lo & 63;
+         blocked[w] |= ((uint64_t)rev) << sh;
+         if (sh > 33 && w + 1 < 4)
+            blocked[w + 1] |= ((uint64_t)rev) >> (64 - sh);
+      }
+
+      for (unsigned m = 0; m < m_max; ++m) {
+         for (unsigned q = 0; q < Q; ++q) {
+            unsigned c = (m * P + q) << shift;
+            if (((blocked[c >> 6] >> (c & 63)) & 1ULL) == 0) {
+               sol[step] = c + class_start;
+               return true;
+            }
+         }
+      }
+      return false;
+   }
+
+   for (unsigned m = 0; m < m_max; ++m) {
+      for (unsigned q = 0; q < Q; ++q) {
+         l->solutions[step] = ((m * P + q) << shift) + class_start;
+         if (lcra_test_linear(l, l->solutions, step))
+            return true;
+      }
+   }
+   return false;
 }
 ''')
 replace_function('LCRA lists: count', '../../panfrost/util/lcra.c',
